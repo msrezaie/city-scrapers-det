@@ -1,4 +1,6 @@
+import random
 import re
+from collections import defaultdict
 from datetime import datetime
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -7,7 +9,7 @@ from city_scrapers_core.constants import BOARD, COMMITTEE, FORUM
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
 from dateutil.relativedelta import relativedelta
-from scrapy import Request
+from scrapy import Request, signals
 from scrapy.spidermiddlewares.httperror import HttpError
 from w3lib.html import remove_tags, replace_entities
 
@@ -33,9 +35,49 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
     months_back = 12
     months_ahead = 2
 
+    # Agendas are posted on BoardDocs, which has one meetings list per committee.
+    # Its lists are loaded first, one request at a time, so each calendar meeting
+    # can be matched to its agenda as it's parsed.
+    boarddocs_host = "go.boarddocs.com"
+    boarddocs_url = "https://go.boarddocs.com/mi/detroit/Board.nsf"
+    boarddocs_public_url = boarddocs_url + "/Public"
+    # Committees from BoardDocs' Board/Committee menu that the calendar has
+    # meetings for
+    boarddocs_committee_ids = [
+        "A4EP6J588C05",  # Board of Education
+        "AV3P665B8A5C",  # Academic
+        "DQ9NPE60E27A",  # Committee of the Whole
+        "ASYP7H633D29",  # Finance
+        "BSKM5F5990B6",  # Oversight
+        "ASYP7U6348D3",  # Policy
+    ]
+    # Same headers as colum_boe: CloudFront answers Scrapy's User-Agent with a
+    # 403, and a Chrome one with a blank 200
+    boarddocs_headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+        ),
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    # Title words that don't tell meetings on the same day apart
+    title_stop_words = {"dpscd", "board", "committee", "meeting", "the", "of", "and"}
+
+    # As in colum_boe: CloudFront limits requests per IP over about 5 minutes. On
+    # a 403 from BoardDocs the crawl pauses for a cooldown, then retries the
+    # request. The cooldown doubles each time the retry is blocked again, up to
+    # max_cooldown_seconds. After max_cooldowns blocks in a row BoardDocs is
+    # skipped and the calendar is scraped without agenda links. All three can be
+    # set with -a, e.g. -a cooldown_seconds=120.
+    cooldown_seconds = 330
+    max_cooldown_seconds = 600
+    max_cooldowns = 3
+
     custom_settings = {
         "ROBOTSTXT_OBEY": False,
-        # Plain Scrapy with a Firefox User-Agent
+        "COOKIES_ENABLED": True,
+        # Plain Scrapy with a Firefox User-Agent for the calendar. BoardDocs
+        # requests send their own headers.
         "USER_AGENT": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) "
             "Gecko/20100101 Firefox/140.0"
@@ -55,7 +97,190 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
         "fisher building": "3011 W. Grand Blvd. Detroit, MI 48202",
     }
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # -a arguments arrive as strings
+        self.cooldown_seconds = float(self.cooldown_seconds)
+        self.max_cooldown_seconds = float(self.max_cooldown_seconds)
+        self.max_cooldowns = int(self.max_cooldowns)
+        # BoardDocs meetings by date, as {"20261110": [(name, id), ...]}
+        self.boarddocs_meetings = defaultdict(list)
+        self._blocks_in_a_row = 0
+        self._ok_since_block = 0
+        self._cooldown_call = None
+
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(
+            spider._on_response_received, signal=signals.response_received
+        )
+        crawler.signals.connect(spider._on_spider_closed, signal=signals.spider_closed)
+        return spider
+
     def start_requests(self):
+        # The public page first, as in colum_boe, in case CloudFront wants its
+        # cookies. Its response isn't used.
+        yield Request(
+            self.boarddocs_public_url,
+            headers={
+                **self.boarddocs_headers,
+                "Accept": (
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                ),
+            },
+            callback=self._next_boarddocs_request,
+            errback=self._boarddocs_failed,
+            meta={"next_index": 0},
+            dont_filter=True,
+        )
+
+    # BoardDocs
+
+    def _next_boarddocs_request(self, response=None, next_index=None):
+        """The meetings list of the next committee, or the calendar once all the
+        lists are done"""
+        if next_index is None:
+            next_index = response.meta["next_index"]
+        if next_index >= len(self.boarddocs_committee_ids):
+            self.logger.info(
+                "BoardDocs lists done: meetings on %d dates",
+                len(self.boarddocs_meetings),
+            )
+            yield from self._calendar_requests()
+            return
+        committee_id = self.boarddocs_committee_ids[next_index]
+        yield Request(
+            f"{self.boarddocs_url}/BD-GetMeetingsList?open&0."
+            f"{random.randint(10**14, 10**15 - 1)}",
+            method="POST",
+            body=f"current_committee_id={committee_id}",
+            headers={
+                **self.boarddocs_headers,
+                "Origin": "https://go.boarddocs.com",
+                "Referer": self.boarddocs_public_url,
+            },
+            callback=self._parse_meetings_list,
+            errback=self._boarddocs_failed,
+            meta={"next_index": next_index + 1, "committee_id": committee_id},
+            dont_filter=True,
+        )
+
+    def _parse_meetings_list(self, response):
+        committee_id = response.meta["committee_id"]
+        try:
+            meetings = response.json()
+        except ValueError:
+            self.logger.warning(
+                "BoardDocs meetings for committee %s are not JSON (%d bytes)",
+                committee_id,
+                len(response.body),
+            )
+            meetings = []
+        count = 0
+        # The list ends with an empty object
+        for meeting in meetings:
+            if (
+                isinstance(meeting, dict)
+                and meeting.get("numberdate")
+                and meeting.get("unique")
+            ):
+                self.boarddocs_meetings[meeting["numberdate"]].append(
+                    (meeting.get("name", ""), meeting["unique"])
+                )
+                count += 1
+        self.logger.info("BoardDocs committee %s: %d meetings", committee_id, count)
+        yield from self._next_boarddocs_request(response)
+
+    def _on_response_received(self, response, request, spider):
+        """Debug: log every BoardDocs response. A 403 pauses the crawl right
+        away, since the errback that starts the cooldown runs after Scrapy has
+        sent the next request. A successful response ends a block."""
+        if self.boarddocs_host not in response.url:
+            return
+        self.logger.info(
+            "BoardDocs %s %s: status=%s bytes=%d x-cache=%s",
+            request.method,
+            response.url.split("?")[0].rsplit("/", 1)[-1],
+            response.status,
+            len(response.body),
+            response.headers.get("X-Cache", b"").decode(),
+        )
+        if response.status == 403:
+            self.crawler.engine.pause()
+        elif response.status == 200:
+            self._blocks_in_a_row = 0
+            self._ok_since_block += 1
+
+    def _boarddocs_failed(self, failure):
+        """A 403 is retried after a cooldown. Other failures, and a block that
+        outlasts the cooldowns, are logged and the crawl moves on: to the next
+        list, or straight to the calendar when BoardDocs stays blocked."""
+        if failure.check(HttpError) and failure.value.response.status == 403:
+            request = failure.request
+            if self._cooldown_call is not None and self._cooldown_call.active():
+                # Already paused: a request sent just before the pause
+                yield request.copy()
+                return
+            if self._blocks_in_a_row < self.max_cooldowns:
+                yield self._start_cooldown(request)
+                return
+            self.logger.error(
+                "BoardDocs still returns 403 after %d cooldowns, skipping it",
+                self._blocks_in_a_row,
+            )
+            self.crawler.engine.unpause()
+            yield from self._calendar_requests()
+            return
+        self.logger.warning(
+            "BoardDocs request failed, continuing: %s %r",
+            failure.request.url,
+            failure.value,
+        )
+        yield from self._next_boarddocs_request(
+            next_index=failure.request.meta["next_index"]
+        )
+
+    def _start_cooldown(self, request):
+        """Pause the crawl and return a copy of the blocked request to retry
+        after the cooldown"""
+        self._blocks_in_a_row += 1
+        delay = min(
+            self.cooldown_seconds * 2 ** (self._blocks_in_a_row - 1),
+            self.max_cooldown_seconds,
+        )
+        self.logger.warning(
+            "BoardDocs returned 403 after %d successful responses; pausing %ds "
+            "(cooldown %d of %d) before retrying %s",
+            self._ok_since_block,
+            delay,
+            self._blocks_in_a_row,
+            self.max_cooldowns,
+            request.url,
+        )
+        self._ok_since_block = 0
+        self.crawler.stats.inc_value(f"{self.name}/cooldowns", spider=self)
+        self.crawler.stats.inc_value(
+            f"{self.name}/cooldown_seconds", delay, spider=self
+        )
+        # Imported here so that importing the spider doesn't install a reactor
+        from twisted.internet import reactor
+
+        self.crawler.engine.pause()
+        self._cooldown_call = reactor.callLater(delay, self._end_cooldown, delay)
+        return request.copy()
+
+    def _end_cooldown(self, delay):
+        self.logger.info("Cooldown of %ds over, resuming", delay)
+        self.crawler.engine.unpause()
+
+    def _on_spider_closed(self, spider, reason):
+        if self._cooldown_call is not None and self._cooldown_call.active():
+            self._cooldown_call.cancel()
+
+    # Calendar
+
+    def _calendar_requests(self):
         # The current month in Detroit, not on the machine running the crawl
         this_month = datetime.now(tz=ZoneInfo(self.timezone)).replace(day=1)
         for offset in range(-self.months_back, self.months_ahead + 1):
@@ -69,7 +294,8 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             )
 
     def log_failure(self, failure):
-        """Debug: log each failed request, and whether Cloudflare blocked it"""
+        """Debug: log each failed calendar request, and whether Cloudflare
+        blocked it"""
         if failure.check(HttpError):
             response = failure.value.response
             title = response.css("title::text").get(default="").strip()
@@ -138,7 +364,7 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             all_day=False,
             time_notes="",
             location=self._parse_location(response, description),
-            links=[],
+            links=self._boarddocs_links(title, start),
             source=source or self.calendar_url,
         )
         meeting["status"] = self._get_status(meeting, text=description)
@@ -230,3 +456,49 @@ class DetBoardOfEducationSpider(CityScrapersSpider):
             if name_match:
                 name = name_match.group(1)
         return {"name": name, "address": address}
+
+    def _boarddocs_links(self, title, start):
+        """Link to the meeting's BoardDocs agenda, which has its attachments.
+
+        BoardDocs titles differ from the calendar's ("Regular Board Meeting" vs
+        "DPSCD Regular Board Meeting"), so meetings are matched by date, and by the
+        title words they share when there's more than one meeting that day.
+        """
+        words = self._title_words(title)
+        same_day = self.boarddocs_meetings.get(start.strftime("%Y%m%d"), [])
+        scored = []
+        for name, boarddocs_id in same_day:
+            name_words = self._title_words(name)
+            shared = len(words & name_words)
+            if shared:
+                scored.append((shared / len(words | name_words), boarddocs_id))
+        scored.sort(reverse=True)
+        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+            self.logger.warning(
+                "Several BoardDocs agendas match %s on %s", title, start.date()
+            )
+            scored = []
+        if not scored:
+            # Debug: how often the calendar and BoardDocs disagree
+            self.logger.info(
+                "No BoardDocs agenda for %r on %s (BoardDocs that day: %s)",
+                title,
+                start.date(),
+                [name for name, _ in same_day] or "nothing",
+            )
+            self.crawler.stats.inc_value(f"{self.name}/no_agenda", spider=self)
+            return []
+        self.crawler.stats.inc_value(f"{self.name}/agenda_matched", spider=self)
+        return [
+            {
+                "title": "Agenda",
+                "href": f"{self.boarddocs_url}/goto?open&id={scored[0][1]}",
+            }
+        ]
+
+    def _title_words(self, title):
+        """Distinguishing words of a title, without plurals ("Academics")"""
+        words = {
+            re.sub(r"s$", "", word) for word in re.findall(r"[a-z]+", title.lower())
+        }
+        return words - self.title_stop_words

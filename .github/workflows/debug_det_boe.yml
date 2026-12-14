@@ -32,7 +32,9 @@ jobs:
           pipenv sync
           pipenv run pip list | grep -iE "^(scrapy|twisted|w3lib|city.scrapers.core) "
 
-      # Step 1 is plain Scrapy against the calendar only: no browser to install
+      # Plain Scrapy for the calendar and BoardDocs: no browser to install.
+      # No probe requests to BoardDocs here: CloudFront limits requests per IP,
+      # and a probe would count against the crawl
 
       - name: Runner IP
         run: curl -sS https://api.ipify.org; echo
@@ -42,10 +44,10 @@ jobs:
           export PYTHONPATH=$(pwd):$PYTHONPATH
           pipenv run scrapy crawl det_board_of_education -O output.json -s LOG_LEVEL=DEBUG \
             2>&1 | tee crawl.log || true
-          echo "--- spider log (calendar months, blocked requests)"
+          echo "--- spider log (BoardDocs responses and cooldowns, calendar months, agenda matching)"
           grep -E "\[det_board_of_education\] (INFO|WARNING|ERROR)" crawl.log || true
           echo "--- stats"
-          grep -E "downloader/response_status_count|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
+          grep -E "downloader/response_status_count|det_board_of_education/|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
           echo "--- meetings"
           python3 -c "
           import collections, json
@@ -53,7 +55,8 @@ jobs:
               items = json.load(open('output.json'))
           except Exception as e:
               print('no output.json:', e); raise SystemExit
-          print(len(items), 'meetings from the calendar')
+          linked = [i for i in items if i['links']]
+          print(len(items), 'meetings from the calendar,', len(linked), 'with a BoardDocs agenda link')
           print('by month:', sorted(collections.Counter(i['start'][:7] for i in items).items()))
           "
 
