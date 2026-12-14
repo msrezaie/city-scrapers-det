@@ -30,15 +30,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip pipenv
           pipenv sync
-          pipenv run pip list | grep -iE "^(scrapy|twisted|w3lib|playwright|city.scrapers.core) "
+          pipenv run pip list | grep -iE "^(scrapy|twisted|w3lib|city.scrapers.core) "
 
-      # The spider launches Firefox through Playwright itself, so the browser
-      # matching the locked playwright version has to be installed
-      - name: Install Firefox for Playwright
-        run: pipenv run playwright install --with-deps firefox
+      # Step 1 is plain Scrapy against the calendar only: no browser to install
 
-      # No probe requests to BoardDocs here: CloudFront blocks a runner after
-      # 0 to 20 calls, and a probe would use them up before the crawl
       - name: Runner IP
         run: curl -sS https://api.ipify.org; echo
 
@@ -47,10 +42,10 @@ jobs:
           export PYTHONPATH=$(pwd):$PYTHONPATH
           pipenv run scrapy crawl det_board_of_education -O output.json -s LOG_LEVEL=DEBUG \
             2>&1 | tee crawl.log || true
-          echo "--- spider log (Firefox, BoardDocs lists, failures)"
+          echo "--- spider log (calendar months, blocked requests)"
           grep -E "\[det_board_of_education\] (INFO|WARNING|ERROR)" crawl.log || true
           echo "--- stats"
-          grep -E "item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
+          grep -E "downloader/response_status_count|item_scraped_count|spider_exceptions|finish_reason|elapsed_time|log_count/(WARNING|ERROR)" crawl.log || true
           echo "--- meetings"
           python3 -c "
           import collections, json
@@ -58,12 +53,7 @@ jobs:
               items = json.load(open('output.json'))
           except Exception as e:
               print('no output.json:', e); raise SystemExit
-          calendar = [i for i in items if 'detroitk12.org' in i['source']]
-          boarddocs = [i for i in items if 'boarddocs.com' in i['source']]
-          print(len(items), 'total:', len(calendar), 'from the calendar,', len(boarddocs), 'from BoardDocs')
-          # BoardDocs meetings whose details call failed have no time or place
-          no_details = [i for i in boarddocs if i['location']['name'] == 'TBD' and not i['description']]
-          print(len(no_details), 'BoardDocs meetings without details (TBD, no description)')
+          print(len(items), 'meetings from the calendar')
           print('by month:', sorted(collections.Counter(i['start'][:7] for i in items).items()))
           "
 
